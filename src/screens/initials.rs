@@ -1,0 +1,1222 @@
+use crate::act;
+use crate::assets::AssetManager;
+use crate::assets::i18n::tr;
+use crate::assets::{FontRole, current_machine_font_key};
+use crate::engine::audio;
+use crate::engine::present::actors::{Actor, SizeSpec};
+use crate::engine::present::cache::{SharedStrCache, cached_shared_str};
+use crate::engine::present::color;
+use crate::engine::space::{screen_center_x, screen_center_y, screen_height};
+use crate::game::profile;
+use crate::game::scores;
+use crate::game::stage_stats;
+use crate::screens::components::shared::{transitions, visual_style_bg};
+use crate::screens::{Screen, ScreenAction};
+use deadsync_input::{InputEvent, VirtualAction};
+use deadsync_profile as profile_data;
+use deadsync_score as score_data;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+/* ---------------------------- transitions ---------------------------- */
+const TRANSITION_IN_DURATION: f32 = 0.4;
+const TRANSITION_OUT_DURATION: f32 = 0.4;
+
+const STAGE_CYCLE_SECONDS: f32 = 4.0;
+
+const CHARACTER_LIMIT: usize = profile_data::PLAYER_INITIALS_MAX_LEN;
+
+/* -------------------------- hold-to-scroll timing ------------------------- */
+// ITGmania `_fallback` [ScreenNameEntryTraditional]: RepeatDelay=1/4, RepeatRate=15.
+const NAV_INITIAL_HOLD_DELAY: Duration = Duration::from_millis(250);
+const NAV_REPEAT_SCROLL_INTERVAL: Duration = Duration::from_nanos(66_666_667); // 1/15s
+
+const WHEEL_CHAR_WIDTH: f32 = 40.0;
+const WHEEL_NUM_ITEMS: usize = 7;
+const WHEEL_FOCUS_POS: usize = 3; // Simply Love's sick_wheel focus_pos for num_items=7
+const WHEEL_SLIDE_SECONDS: f32 = 0.075; // SL: AlphabetCharacterMT.lua linear(0.075)
+const WHEEL_HIDE_FADE_SECONDS: f32 = 0.25;
+const TEXT_CACHE_LIMIT: usize = 256;
+
+// Layout (Simply Love semantics)
+const PLAYER_FRAME_X_OFF: f32 = 160.0;
+const PLAYER_FRAME_Y_OFF: f32 = -20.0;
+const WHEEL_X_IN_FRAME: f32 = 40.0;
+const WHEEL_Y_IN_FRAME: f32 = 58.0;
+const PLAYERNAME_X: f32 = -80.0;
+const CURSOR_Y_IN_FRAME: f32 = 58.0;
+const HIGHSCORE_LIST_ZOOM: f32 = 0.95; // SL: HighScoreList.lua list:zoom(0.95)
+const HIGHSCORE_Y_GLOBAL: f32 = 68.0;
+const HIGHSCORE_ROW_HEIGHT: f32 = 22.0 * HIGHSCORE_LIST_ZOOM;
+const HIGHSCORE_ROW_COUNT: usize = 5;
+const HIGHSCORE_TEXT_ZOOM: f32 = HIGHSCORE_LIST_ZOOM;
+const HIGHSCORE_HIGHLIGHT_PERIOD: f32 = 4.0 / 3.0;
+
+// Cursor.png (Simply Love): 496x92, zoom(0.5)
+const NAME_ENTRY_CURSOR_TEX: &str = "name_entry_cursor.png";
+const NAME_ENTRY_CURSOR_ZOOM: f32 = 0.5;
+
+// NameEntry wheel masking (Simply Love: 3 MaskSource quads leave two “windows”).
+const MASK_OUTER_X: f32 = 272.0;
+const MASK_CENTER_HALF_W: f32 = 55.0; // CenterMask is 110px wide
+
+const POSSIBLE_CHARS: [&str; 40] = [
+    "&BACK;", "&OK;", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
+    "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "0", "1", "2", "3", "4", "5", "6", "7",
+    "8", "9", "?", "!",
+];
+
+static POSSIBLE_CHAR_TEXT: LazyLock<[Arc<str>; POSSIBLE_CHARS.len()]> =
+    LazyLock::new(|| POSSIBLE_CHARS.map(Arc::<str>::from));
+
+thread_local! {
+    static STR_REF_CACHE: RefCell<SharedStrCache> =
+        RefCell::new(HashMap::with_capacity(64));
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WheelItem {
+    info_index: usize,
+    x: f32,
+    x0: f32,
+    x1: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavDirection {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug)]
+struct Wheel {
+    info_pos: i32,
+    anim_elapsed: Option<f32>,
+    items: [WheelItem; WHEEL_NUM_ITEMS],
+}
+
+#[derive(Clone, Debug)]
+struct PlayerEntry {
+    joined: bool,
+    can_enter: bool,
+    done: bool,
+    hide_elapsed: f32,
+    name: String,
+    wheel: Wheel,
+    nav_key_held_direction: Option<NavDirection>,
+    nav_key_held_since: Option<Instant>,
+    nav_key_last_scrolled_at: Option<Instant>,
+}
+
+#[derive(Clone, Debug)]
+struct ChartScoreCache {
+    chart_hash: String,
+    entries: Vec<score_data::LeaderboardEntry>,
+    used: Vec<bool>,
+}
+
+#[derive(Clone, Debug)]
+struct HighScoreRow {
+    rank: String,
+    name: String,
+    score: String,
+    date: String,
+    is_highlight: bool,
+}
+
+#[derive(Clone, Debug)]
+struct StageHighScores {
+    rows: Vec<HighScoreRow>,
+}
+
+pub struct State {
+    pub active_color_index: i32,
+    bg: visual_style_bg::State,
+    elapsed: f32,
+    finish_hold_elapsed: Option<f32>,
+    players: [PlayerEntry; 2],
+    highscore_lists: [Vec<Option<StageHighScores>>; 2],
+}
+
+fn player_color_rgba(side: profile_data::PlayerSide, active_color_index: i32) -> [f32; 4] {
+    match side {
+        profile_data::PlayerSide::P1 => color::simply_love_rgba(active_color_index),
+        profile_data::PlayerSide::P2 => color::simply_love_rgba(active_color_index - 2),
+    }
+}
+
+fn sanitize_name(raw: &str) -> String {
+    profile_data::sanitize_player_initials(raw)
+}
+
+#[inline(always)]
+fn wrap_info_index(info_pos: i32, slot_index1: usize, len: usize) -> usize {
+    // Simply Love's wrapped_index(start, offset, set_size):
+    // ((start - 1 + offset) % set_size) + 1
+    let len_i = len as i32;
+    let start = info_pos;
+    let offset = slot_index1 as i32;
+    let idx1 = (start - 1 + offset).rem_euclid(len_i) + 1;
+    (idx1 - 1) as usize
+}
+
+#[inline(always)]
+fn slot_x(slot_index1: usize) -> f32 {
+    let center = (WHEEL_NUM_ITEMS as f32 / 2.0).ceil();
+    WHEEL_CHAR_WIDTH * ((slot_index1 as f32) - center)
+}
+
+impl Wheel {
+    fn new(starting_char_index1: i32) -> Self {
+        let len = POSSIBLE_CHARS.len();
+        let start_pos = starting_char_index1 - WHEEL_FOCUS_POS as i32;
+
+        Self {
+            info_pos: start_pos,
+            anim_elapsed: None,
+            items: std::array::from_fn(|i| {
+                let slot = i + 1;
+                let x = slot_x(slot);
+                WheelItem {
+                    info_index: wrap_info_index(start_pos, slot, len),
+                    x,
+                    x0: x,
+                    x1: x,
+                }
+            }),
+        }
+    }
+
+    #[inline(always)]
+    fn focused_info_index(&self) -> usize {
+        self.items[WHEEL_FOCUS_POS - 1].info_index
+    }
+
+    fn finish_tweens(&mut self) {
+        let Some(t) = self.anim_elapsed else {
+            return;
+        };
+        let p = (t / WHEEL_SLIDE_SECONDS).clamp(0.0, 1.0);
+        for it in &mut self.items {
+            it.x = it.x0 + (it.x1 - it.x0) * p;
+            it.x0 = it.x;
+        }
+        self.anim_elapsed = None;
+    }
+
+    fn start_tween_to_slots(&mut self) {
+        for (i, it) in self.items.iter_mut().enumerate() {
+            let slot = i + 1;
+            it.x0 = it.x;
+            it.x1 = slot_x(slot);
+        }
+        self.anim_elapsed = Some(0.0);
+    }
+
+    fn sync_info_indices(&mut self) {
+        let len = POSSIBLE_CHARS.len();
+        for (i, it) in self.items.iter_mut().enumerate() {
+            let slot = i + 1;
+            it.info_index = wrap_info_index(self.info_pos, slot, len);
+        }
+    }
+
+    fn scroll_by(&mut self, dir: i32) {
+        if dir == 0 || POSSIBLE_CHARS.is_empty() {
+            return;
+        }
+
+        self.finish_tweens();
+
+        self.info_pos = self.info_pos.saturating_add(dir);
+        if dir > 0 {
+            self.items.rotate_left(dir as usize);
+        } else {
+            self.items.rotate_right((-dir) as usize);
+        }
+        self.sync_info_indices();
+
+        // Simply Love's sick_wheel rotates actors, which means the wrapped item (slot 7 -> slot 1)
+        // would tween across the whole row when scrolling left. That looks jarring in our
+        // clip-rect implementation, so "spawn" the wrapped item just offscreen to the left so it
+        // slides in the same direction as the other items.
+        if dir < 0 {
+            let spawn_x = slot_x(1) - WHEEL_CHAR_WIDTH;
+            let it = &mut self.items[0];
+            it.x = spawn_x;
+            it.x0 = spawn_x;
+            it.x1 = spawn_x;
+        }
+        self.start_tween_to_slots();
+    }
+
+    fn scroll_to_pos(&mut self, focused_char_index1: i32) {
+        if POSSIBLE_CHARS.is_empty() {
+            return;
+        }
+
+        let start_pos = focused_char_index1 - WHEEL_FOCUS_POS as i32;
+        let shift_amount = start_pos - self.info_pos;
+        if shift_amount == 0 {
+            return;
+        }
+
+        self.finish_tweens();
+        self.info_pos = start_pos;
+
+        if shift_amount.abs() < WHEEL_NUM_ITEMS as i32 {
+            if shift_amount > 0 {
+                self.items.rotate_left(shift_amount as usize);
+            } else {
+                self.items.rotate_right((-shift_amount) as usize);
+            }
+        }
+
+        self.sync_info_indices();
+        self.start_tween_to_slots();
+    }
+
+    fn update(&mut self, dt: f32) {
+        let Some(t) = &mut self.anim_elapsed else {
+            return;
+        };
+        *t = (*t + dt).max(0.0);
+        let p = (*t / WHEEL_SLIDE_SECONDS).clamp(0.0, 1.0);
+        for it in &mut self.items {
+            it.x = it.x0 + (it.x1 - it.x0) * p;
+        }
+        if p >= 1.0 {
+            for it in &mut self.items {
+                it.x = it.x1;
+                it.x0 = it.x;
+            }
+            self.anim_elapsed = None;
+        }
+    }
+}
+
+fn month_abbr(index: usize) -> std::sync::Arc<str> {
+    const KEYS: [&str; 12] = [
+        "MonthJan", "MonthFeb", "MonthMar", "MonthApr", "MonthMay", "MonthJun", "MonthJul",
+        "MonthAug", "MonthSep", "MonthOct", "MonthNov", "MonthDec",
+    ];
+    if index < KEYS.len() {
+        tr("Initials", KEYS[index])
+    } else {
+        std::sync::Arc::from("???")
+    }
+}
+
+#[inline(always)]
+fn cached_str_ref(text: &str) -> Arc<str> {
+    cached_shared_str(&STR_REF_CACHE, text, TEXT_CACHE_LIMIT)
+}
+
+fn format_highscore_date(date: &str) -> String {
+    let trimmed = date.trim();
+    if trimmed.is_empty() {
+        return "----------".to_string();
+    }
+
+    let ymd = trimmed.split_once(' ').map_or(trimmed, |(d, _)| d);
+    let mut parts = ymd.split('-');
+    let (Some(year), Some(month), Some(day)) = (parts.next(), parts.next(), parts.next()) else {
+        return trimmed.to_string();
+    };
+
+    let Some(month_idx) = month
+        .parse::<usize>()
+        .ok()
+        .and_then(|m| m.checked_sub(1))
+        .filter(|m| *m < 12)
+    else {
+        return trimmed.to_string();
+    };
+    let Some(day_num) = day.parse::<u32>().ok().filter(|d| *d > 0) else {
+        return trimmed.to_string();
+    };
+
+    format!("{} {}, {}", month_abbr(month_idx), day_num, year)
+}
+
+#[inline(always)]
+fn highscore_text_score(score_10000: f64) -> String {
+    format!("{:.2}%", (score_10000 / 100.0).clamp(0.0, 100.0))
+}
+
+#[inline(always)]
+fn stage_score_10000(score_percent: f64) -> f64 {
+    (score_percent * 10000.0).round()
+}
+
+#[inline(always)]
+fn is_matching_stage_score(entry_score: f64, stage_score: f64) -> bool {
+    (entry_score - stage_score).abs() <= 0.5
+}
+
+#[inline(always)]
+fn highscore_rank_window(highlight_rank: Option<u32>) -> (u32, u32) {
+    let mut lower: u32 = 1;
+    let mut upper: u32 = HIGHSCORE_ROW_COUNT as u32;
+    if let Some(rank) = highlight_rank
+        && rank > upper
+    {
+        lower = lower.saturating_add(rank - upper);
+        upper = rank;
+    }
+    (lower, upper)
+}
+
+fn find_chart_score_cache<'a>(
+    chart_caches: &'a mut Vec<ChartScoreCache>,
+    chart_hash: &str,
+) -> &'a mut ChartScoreCache {
+    if let Some(idx) = chart_caches
+        .iter()
+        .position(|cache| cache.chart_hash == chart_hash)
+    {
+        return &mut chart_caches[idx];
+    }
+
+    let entries = scores::get_machine_leaderboard_local(chart_hash, usize::MAX);
+    chart_caches.push(ChartScoreCache {
+        chart_hash: chart_hash.to_string(),
+        used: vec![false; entries.len()],
+        entries,
+    });
+
+    let last = chart_caches.len().saturating_sub(1);
+    &mut chart_caches[last]
+}
+
+fn consume_highlight_rank(
+    entries: &[score_data::LeaderboardEntry],
+    used: &mut [bool],
+    initials: &str,
+    target_score_10000: f64,
+) -> Option<u32> {
+    if initials.trim().is_empty() {
+        return None;
+    }
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if used.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        if entry.name != initials || !is_matching_stage_score(entry.score, target_score_10000) {
+            continue;
+        }
+        if let Some(flag) = used.get_mut(idx) {
+            *flag = true;
+        }
+        return Some(entry.rank.max(1));
+    }
+
+    None
+}
+
+fn build_stage_highscores(
+    entries: &[score_data::LeaderboardEntry],
+    highlight_rank: Option<u32>,
+) -> StageHighScores {
+    let (lower, upper) = highscore_rank_window(highlight_rank);
+    let mut rows = Vec::with_capacity(HIGHSCORE_ROW_COUNT);
+
+    for rank in lower..=upper {
+        let entry = entries.get(rank.saturating_sub(1) as usize);
+        let (name, score, date) = if let Some(entry) = entry {
+            let name = {
+                let trimmed = entry.name.trim();
+                if trimmed.is_empty() {
+                    "----".to_string()
+                } else {
+                    entry.name.clone()
+                }
+            };
+            (
+                name,
+                highscore_text_score(entry.score),
+                format_highscore_date(&entry.date),
+            )
+        } else {
+            (
+                "----".to_string(),
+                "------".to_string(),
+                "----------".to_string(),
+            )
+        };
+
+        rows.push(HighScoreRow {
+            rank: format!("{rank}."),
+            name,
+            score,
+            date,
+            is_highlight: highlight_rank == Some(rank),
+        });
+    }
+
+    StageHighScores { rows }
+}
+
+fn build_side_highscore_lists(
+    side: profile_data::PlayerSide,
+    initials: &str,
+    stages: &[stage_stats::StageSummary],
+) -> Vec<Option<StageHighScores>> {
+    let mut out = vec![None; stages.len()];
+    let mut chart_caches: Vec<ChartScoreCache> = Vec::with_capacity(stages.len());
+    let side_idx = profile_data::player_side_index(side);
+
+    for stage_idx in (0..stages.len()).rev() {
+        let Some(player_stage) = stages
+            .get(stage_idx)
+            .and_then(|s| s.players.get(side_idx))
+            .and_then(|p| p.as_ref())
+        else {
+            continue;
+        };
+
+        let cache =
+            find_chart_score_cache(&mut chart_caches, player_stage.chart.short_hash.as_str());
+        let highlight = consume_highlight_rank(
+            cache.entries.as_slice(),
+            cache.used.as_mut_slice(),
+            initials,
+            stage_score_10000(player_stage.score_percent),
+        );
+
+        out[stage_idx] = Some(build_stage_highscores(cache.entries.as_slice(), highlight));
+    }
+
+    out
+}
+
+pub fn set_highscore_lists(state: &mut State, stages: &[stage_stats::StageSummary]) {
+    let p1_initials = state.players[profile_data::player_side_index(profile_data::PlayerSide::P1)]
+        .name
+        .clone();
+    let p2_initials = state.players[profile_data::player_side_index(profile_data::PlayerSide::P2)]
+        .name
+        .clone();
+
+    state.highscore_lists[profile_data::player_side_index(profile_data::PlayerSide::P1)] =
+        build_side_highscore_lists(profile_data::PlayerSide::P1, p1_initials.as_str(), stages);
+    state.highscore_lists[profile_data::player_side_index(profile_data::PlayerSide::P2)] =
+        build_side_highscore_lists(profile_data::PlayerSide::P2, p2_initials.as_str(), stages);
+}
+
+fn player_entry_for(side: profile_data::PlayerSide) -> PlayerEntry {
+    let joined = profile::is_session_side_joined(side);
+    let persistent = joined && !profile::is_session_side_guest(side);
+    let can_enter = persistent;
+
+    let name = if persistent {
+        profile::get_for_side(side).player_initials
+    } else {
+        String::new()
+    };
+
+    // Simply Love: focus starts on OK if a persistent profile has a previous name.
+    let focus_char_index1 = if persistent && !name.is_empty() {
+        2 // "&OK;"
+    } else {
+        3 // "A"
+    };
+
+    PlayerEntry {
+        joined,
+        can_enter,
+        done: !can_enter,
+        hide_elapsed: 0.0,
+        name,
+        wheel: Wheel::new(focus_char_index1),
+        nav_key_held_direction: None,
+        nav_key_held_since: None,
+        nav_key_last_scrolled_at: None,
+    }
+}
+
+fn reset_nav_hold(p: &mut PlayerEntry) {
+    p.nav_key_held_direction = None;
+    p.nav_key_held_since = None;
+    p.nav_key_last_scrolled_at = None;
+}
+
+fn on_nav_press(p: &mut PlayerEntry, dir: NavDirection) {
+    let now = Instant::now();
+    p.nav_key_held_direction = Some(dir);
+    p.nav_key_held_since = Some(now);
+    p.nav_key_last_scrolled_at = Some(now);
+}
+
+fn on_nav_release(p: &mut PlayerEntry, dir: NavDirection) {
+    if p.nav_key_held_direction == Some(dir) {
+        reset_nav_hold(p);
+    }
+}
+
+fn update_hold_scroll(p: &mut PlayerEntry) {
+    if !(p.joined && p.can_enter) || p.done {
+        reset_nav_hold(p);
+        return;
+    }
+    let Some(dir) = p.nav_key_held_direction else {
+        return;
+    };
+    let Some(held_since) = p.nav_key_held_since else {
+        return;
+    };
+    let Some(last_at) = p.nav_key_last_scrolled_at else {
+        return;
+    };
+
+    let now = Instant::now();
+    if now.duration_since(held_since) < NAV_INITIAL_HOLD_DELAY {
+        return;
+    }
+    if now.duration_since(last_at) < NAV_REPEAT_SCROLL_INTERVAL {
+        return;
+    }
+
+    let dist = match dir {
+        NavDirection::Left => -1,
+        NavDirection::Right => 1,
+    };
+    p.wheel.scroll_by(dist);
+    audio::play_sfx("assets/sounds/change.ogg");
+    p.nav_key_last_scrolled_at = Some(now);
+}
+
+pub fn init() -> State {
+    State {
+        active_color_index: color::DEFAULT_COLOR_INDEX, // overwritten by app
+        bg: visual_style_bg::State::new(),
+        elapsed: 0.0,
+        finish_hold_elapsed: None,
+        players: [
+            player_entry_for(profile_data::PlayerSide::P1),
+            player_entry_for(profile_data::PlayerSide::P2),
+        ],
+        highscore_lists: [Vec::new(), Vec::new()],
+    }
+}
+
+fn all_done(state: &State) -> bool {
+    state.players.iter().filter(|p| p.can_enter).all(|p| p.done)
+}
+
+fn start_finish(state: &mut State) {
+    if state.finish_hold_elapsed.is_some() {
+        return;
+    }
+
+    for side in [profile_data::PlayerSide::P1, profile_data::PlayerSide::P2] {
+        let ix = profile_data::player_side_index(side);
+        let p = &state.players[ix];
+        if !(p.joined && p.can_enter) {
+            continue;
+        }
+        if profile::is_session_side_guest(side) {
+            continue;
+        }
+        let name = sanitize_name(&p.name);
+        if name.is_empty() {
+            continue;
+        }
+        profile::update_player_initials_for_side(side, &name);
+    }
+
+    state.finish_hold_elapsed = Some(0.0);
+}
+
+pub fn update(state: &mut State, dt: f32) -> Option<ScreenAction> {
+    state.elapsed = (state.elapsed + dt).max(0.0);
+
+    for p in &mut state.players {
+        if state.finish_hold_elapsed.is_none() {
+            update_hold_scroll(p);
+        }
+        if p.can_enter {
+            p.wheel.update(dt);
+        }
+        if p.can_enter && p.done && p.hide_elapsed < WHEEL_HIDE_FADE_SECONDS {
+            p.hide_elapsed = (p.hide_elapsed + dt).max(0.0);
+        }
+    }
+
+    if let Some(t) = &mut state.finish_hold_elapsed {
+        *t = (*t + dt).max(0.0);
+        if *t >= WHEEL_HIDE_FADE_SECONDS {
+            return Some(ScreenAction::Navigate(Screen::GameOver));
+        }
+        return None;
+    }
+
+    None
+}
+
+fn remove_last_char(p: &mut PlayerEntry) -> bool {
+    p.name.pop().is_some()
+}
+
+fn handle_start(p: &mut PlayerEntry) {
+    let selected = POSSIBLE_CHARS
+        .get(p.wheel.focused_info_index())
+        .copied()
+        .unwrap_or("&OK;");
+    match selected {
+        "&OK;" => {
+            p.done = true;
+            p.hide_elapsed = 0.0;
+            audio::play_sfx("assets/sounds/start.ogg");
+        }
+        "&BACK;" => {
+            if remove_last_char(p) {
+                audio::play_sfx("assets/sounds/change_value.ogg");
+            } else {
+                audio::play_sfx("assets/sounds/boom.ogg");
+            }
+        }
+        ch => {
+            if p.name.len() < CHARACTER_LIMIT {
+                p.name.push_str(ch);
+                audio::play_sfx("assets/sounds/start.ogg");
+            } else {
+                audio::play_sfx("assets/sounds/boom.ogg");
+            }
+
+            if p.name.len() >= CHARACTER_LIMIT {
+                // Simply Love: auto scroll focus to "&OK;" when limit reached.
+                p.wheel.scroll_to_pos(2);
+            }
+        }
+    }
+}
+
+fn handle_delete(p: &mut PlayerEntry) {
+    if remove_last_char(p) {
+        audio::play_sfx("assets/sounds/change_value.ogg");
+    } else {
+        audio::play_sfx("assets/sounds/boom.ogg");
+    }
+}
+
+pub fn handle_input(state: &mut State, ev: &InputEvent) -> ScreenAction {
+    if state.finish_hold_elapsed.is_some() {
+        return ScreenAction::None;
+    }
+
+    let mut handle_for = |side: profile_data::PlayerSide, f: fn(&mut PlayerEntry)| {
+        let ix = profile_data::player_side_index(side);
+        let p = &mut state.players[ix];
+        if !(p.joined && p.can_enter) || p.done {
+            return;
+        }
+        f(p);
+        if all_done(state) {}
+    };
+
+    match ev.action {
+        VirtualAction::p1_menu_left
+        | VirtualAction::p1_left
+        | VirtualAction::p1_menu_up
+        | VirtualAction::p1_up => {
+            let ix = profile_data::player_side_index(profile_data::PlayerSide::P1);
+            let p = &mut state.players[ix];
+            if p.joined && p.can_enter && !p.done {
+                if ev.pressed {
+                    if p.nav_key_held_direction != Some(NavDirection::Left) {
+                        p.wheel.scroll_by(-1);
+                        audio::play_sfx("assets/sounds/change.ogg");
+                        on_nav_press(p, NavDirection::Left);
+                    }
+                } else {
+                    on_nav_release(p, NavDirection::Left);
+                }
+            }
+        }
+        VirtualAction::p1_menu_right
+        | VirtualAction::p1_right
+        | VirtualAction::p1_menu_down
+        | VirtualAction::p1_down => {
+            let ix = profile_data::player_side_index(profile_data::PlayerSide::P1);
+            let p = &mut state.players[ix];
+            if p.joined && p.can_enter && !p.done {
+                if ev.pressed {
+                    if p.nav_key_held_direction != Some(NavDirection::Right) {
+                        p.wheel.scroll_by(1);
+                        audio::play_sfx("assets/sounds/change.ogg");
+                        on_nav_press(p, NavDirection::Right);
+                    }
+                } else {
+                    on_nav_release(p, NavDirection::Right);
+                }
+            }
+        }
+        VirtualAction::p1_start => {
+            if ev.pressed {
+                handle_for(profile_data::PlayerSide::P1, handle_start);
+            }
+        }
+        VirtualAction::p1_select => {
+            if ev.pressed {
+                handle_for(profile_data::PlayerSide::P1, handle_delete);
+            }
+        }
+
+        VirtualAction::p2_menu_left
+        | VirtualAction::p2_left
+        | VirtualAction::p2_menu_up
+        | VirtualAction::p2_up => {
+            let ix = profile_data::player_side_index(profile_data::PlayerSide::P2);
+            let p = &mut state.players[ix];
+            if p.joined && p.can_enter && !p.done {
+                if ev.pressed {
+                    if p.nav_key_held_direction != Some(NavDirection::Left) {
+                        p.wheel.scroll_by(-1);
+                        audio::play_sfx("assets/sounds/change.ogg");
+                        on_nav_press(p, NavDirection::Left);
+                    }
+                } else {
+                    on_nav_release(p, NavDirection::Left);
+                }
+            }
+        }
+        VirtualAction::p2_menu_right
+        | VirtualAction::p2_right
+        | VirtualAction::p2_menu_down
+        | VirtualAction::p2_down => {
+            let ix = profile_data::player_side_index(profile_data::PlayerSide::P2);
+            let p = &mut state.players[ix];
+            if p.joined && p.can_enter && !p.done {
+                if ev.pressed {
+                    if p.nav_key_held_direction != Some(NavDirection::Right) {
+                        p.wheel.scroll_by(1);
+                        audio::play_sfx("assets/sounds/change.ogg");
+                        on_nav_press(p, NavDirection::Right);
+                    }
+                } else {
+                    on_nav_release(p, NavDirection::Right);
+                }
+            }
+        }
+        VirtualAction::p2_start => {
+            if ev.pressed {
+                handle_for(profile_data::PlayerSide::P2, handle_start);
+            }
+        }
+        VirtualAction::p2_select => {
+            if ev.pressed {
+                handle_for(profile_data::PlayerSide::P2, handle_delete);
+            }
+        }
+
+        _ => {}
+    }
+
+    if all_done(state) {
+        start_finish(state);
+    }
+
+    ScreenAction::None
+}
+
+fn stage_index_for(elapsed: f32, num_stages: usize) -> usize {
+    if num_stages == 0 {
+        return 0;
+    }
+    let t = if elapsed.is_finite() && elapsed >= 0.0 {
+        elapsed
+    } else {
+        0.0
+    };
+    ((t / STAGE_CYCLE_SECONDS).floor() as usize) % num_stages
+}
+
+fn fallback_banner_key(active_color_index: i32) -> String {
+    let banner_num = active_color_index.rem_euclid(12) + 1;
+    format!("banner{banner_num}.png")
+}
+
+fn build_banner_and_title(state: &State, stages: &[stage_stats::StageSummary]) -> Vec<Actor> {
+    let mut actors = Vec::with_capacity(4);
+    let cx = screen_center_x();
+
+    let fallback_key = fallback_banner_key(state.active_color_index);
+    actors.push(act!(sprite(fallback_key):
+        align(0.5, 0.5):
+        xy(cx, 121.5):
+        setsize(418.0, 164.0):
+        zoom(0.7):
+        z(10)
+    ));
+
+    if stages.is_empty() {
+        let no_data = tr("EvaluationSummary", "NoStageDataAvailable");
+        actors.push(act!(text:
+            font("miso"):
+            settext(no_data):
+            align(0.5, 0.5):
+            xy(cx, 54.0):
+            zoom(0.8):
+            z(11):
+            diffuse(1.0, 1.0, 1.0, 1.0):
+            horizalign(center)
+        ));
+        return actors;
+    }
+
+    let idx = stage_index_for(state.elapsed, stages.len());
+    let stage = &stages[idx];
+
+    let banner_key = stage
+        .song
+        .banner_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| fallback_banner_key(state.active_color_index));
+    actors.push(act!(sprite(banner_key):
+        align(0.5, 0.5):
+        xy(cx, 121.5):
+        setsize(418.0, 164.0):
+        zoom(0.7):
+        z(11)
+    ));
+
+    let title = stage
+        .song
+        .display_title(crate::config::get().translated_titles);
+    actors.push(act!(text:
+        font("miso"):
+        settext(cached_str_ref(title)):
+        align(0.5, 0.5):
+        xy(cx, 54.0):
+        zoom(1.0):
+        maxwidth(294.0):
+        shadowlength(0.333):
+        z(12):
+        diffuse(1.0, 1.0, 1.0, 1.0):
+        horizalign(center)
+    ));
+
+    actors
+}
+
+fn build_wheel(
+    _side: profile_data::PlayerSide,
+    player_frame_x: f32,
+    p: &PlayerEntry,
+    alpha: f32,
+) -> Actor {
+    let mut children = Vec::with_capacity(WHEEL_NUM_ITEMS);
+
+    // Approximate SL's 3-mask "window" by centering a single clip rect on the cursor.
+    // This keeps the clip symmetric relative to Cursor.png's arrows on both sides.
+    let win_half_w = 0.5 * (MASK_OUTER_X - MASK_CENTER_HALF_W);
+    let win_min = player_frame_x - win_half_w;
+    let win_max = player_frame_x + win_half_w;
+    let wheel_global_x = player_frame_x + WHEEL_X_IN_FRAME;
+    let clip_x = win_min - wheel_global_x;
+    let clip_w = win_max - win_min;
+    let clip_y = -screen_height();
+    let clip_h = screen_height() * 2.0;
+    let clip = Some([clip_x, clip_y, clip_w, clip_h]);
+
+    for item_index in 1..=WHEEL_NUM_ITEMS {
+        let it = &p.wheel.items[item_index - 1];
+        let x = it.x;
+        let content = POSSIBLE_CHAR_TEXT[it.info_index].clone();
+
+        // Mirror AlphabetCharacterMT.lua visibility: hide the right-most two items.
+        let visible = item_index < (WHEEL_NUM_ITEMS - 1);
+        let a = if visible { alpha } else { 0.0 };
+        let (r, g, b) = if item_index == WHEEL_FOCUS_POS {
+            (1.0, 1.0, 1.0)
+        } else {
+            (0.75, 0.75, 0.75)
+        };
+
+        let mut actor = act!(text:
+            font(current_machine_font_key(FontRole::Headline)):
+            settext(content):
+            align(0.5, 0.5):
+            xy(x, 0.0):
+            zoom(0.5):
+            z(12):
+            diffuse(r, g, b, a):
+            horizalign(center)
+        );
+        if let Actor::Text { clip: c, .. } = &mut actor {
+            *c = clip;
+        }
+        children.push(actor);
+    }
+
+    Actor::Frame {
+        align: [0.5, 0.5],
+        offset: [WHEEL_X_IN_FRAME, WHEEL_Y_IN_FRAME],
+        size: [SizeSpec::Px(0.0), SizeSpec::Px(0.0)],
+        children,
+        background: None,
+        z: 12,
+    }
+}
+
+#[inline(always)]
+fn player_frame_x(side: profile_data::PlayerSide) -> f32 {
+    let cx = screen_center_x();
+    match side {
+        profile_data::PlayerSide::P1 => cx - PLAYER_FRAME_X_OFF,
+        profile_data::PlayerSide::P2 => cx + PLAYER_FRAME_X_OFF,
+    }
+}
+
+#[inline(always)]
+fn highlight_row_color(
+    side: profile_data::PlayerSide,
+    active_color_index: i32,
+    elapsed: f32,
+) -> [f32; 4] {
+    let base = player_color_rgba(side, active_color_index);
+    let phase =
+        ((elapsed / HIGHSCORE_HIGHLIGHT_PERIOD) * (std::f32::consts::TAU)).sin() * 0.5 + 0.5;
+    let inv = 1.0 - phase;
+    [
+        base[0] * inv + phase,
+        base[1] * inv + phase,
+        base[2] * inv + phase,
+        1.0,
+    ]
+}
+
+fn build_highscore_list(
+    side: profile_data::PlayerSide,
+    state: &State,
+    stages_len: usize,
+) -> Option<Actor> {
+    if stages_len == 0 {
+        return None;
+    }
+
+    let stage_idx = stage_index_for(state.elapsed, stages_len);
+    let list = state
+        .highscore_lists
+        .get(profile_data::player_side_index(side))
+        .and_then(|all| all.get(stage_idx))
+        .and_then(|list| list.as_ref())?;
+
+    let hl = highlight_row_color(side, state.active_color_index, state.elapsed);
+    let mut children = Vec::with_capacity(HIGHSCORE_ROW_COUNT * 4);
+    let rank_x = -120.0 * HIGHSCORE_LIST_ZOOM;
+    let name_x = -110.0 * HIGHSCORE_LIST_ZOOM;
+    let score_x = -24.0 * HIGHSCORE_LIST_ZOOM;
+    let date_x = 50.0 * HIGHSCORE_LIST_ZOOM;
+    let date_maxw = 165.0 * HIGHSCORE_LIST_ZOOM;
+
+    for (i, row) in list.rows.iter().enumerate() {
+        let y = i as f32 * HIGHSCORE_ROW_HEIGHT;
+        let col = if row.is_highlight {
+            hl
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
+
+        children.push(act!(text:
+            font("miso"):
+            settext(row.rank.clone()):
+            align(1.0, 0.0):
+            xy(rank_x, y):
+            zoom(HIGHSCORE_TEXT_ZOOM):
+            z(11):
+            diffuse(col[0], col[1], col[2], col[3]):
+            horizalign(right)
+        ));
+        children.push(act!(text:
+            font("miso"):
+            settext(row.name.clone()):
+            align(0.0, 0.0):
+            xy(name_x, y):
+            zoom(HIGHSCORE_TEXT_ZOOM):
+            z(11):
+            diffuse(col[0], col[1], col[2], col[3]):
+            horizalign(left)
+        ));
+        children.push(act!(text:
+            font("miso"):
+            settext(row.score.clone()):
+            align(0.0, 0.0):
+            xy(score_x, y):
+            zoom(HIGHSCORE_TEXT_ZOOM):
+            z(11):
+            diffuse(col[0], col[1], col[2], col[3]):
+            horizalign(left)
+        ));
+        children.push(act!(text:
+            font("miso"):
+            settext(row.date.clone()):
+            align(0.0, 0.0):
+            xy(date_x, y):
+            zoom(HIGHSCORE_TEXT_ZOOM):
+            maxwidth(date_maxw):
+            z(11):
+            diffuse(col[0], col[1], col[2], col[3]):
+            horizalign(left)
+        ));
+    }
+
+    Some(Actor::Frame {
+        align: [0.5, 0.5],
+        offset: [player_frame_x(side), screen_center_y() + HIGHSCORE_Y_GLOBAL],
+        size: [SizeSpec::Px(0.0), SizeSpec::Px(0.0)],
+        children,
+        background: None,
+        z: 100,
+    })
+}
+
+fn build_player_frame(side: profile_data::PlayerSide, state: &State) -> Actor {
+    let ix = profile_data::player_side_index(side);
+    let p = &state.players[ix];
+    let px = player_frame_x(side);
+    let cy = screen_center_y();
+
+    let mut children: Vec<Actor> = Vec::with_capacity(32);
+
+    // Quads: behind name, wheel, and high score list.
+    children.push(act!(quad:
+        align(0.5, 0.5):
+        xy(0.0, 0.0):
+        zoomto(300.0, screen_height() / 7.0):
+        diffuse(0.0, 0.0, 0.0, 0.75):
+        z(10)
+    ));
+    children.push(act!(quad:
+        align(0.5, 0.5):
+        xy(0.0, CURSOR_Y_IN_FRAME):
+        zoomto(300.0, screen_height() / 10.0):
+        diffuse(0.0, 0.0, 0.0, 0.5):
+        z(10)
+    ));
+    children.push(act!(quad:
+        align(0.5, 0.5):
+        xy(0.0, 142.0):
+        zoomto(300.0, screen_height() / 4.0):
+        diffuse(0.0, 0.0, 0.0, 0.25):
+        z(10)
+    ));
+
+    if p.can_enter {
+        // PlayerName text (stays visible even after finishing input).
+        children.push(act!(text:
+            font(current_machine_font_key(FontRole::Headline)):
+            settext(p.name.clone()):
+            align(0.0, 0.5):
+            xy(PLAYERNAME_X, 0.0):
+            zoom(0.75):
+            z(12):
+            diffuse(1.0, 1.0, 1.0, 1.0):
+            horizalign(left)
+        ));
+
+        let alpha = if p.done {
+            1.0 - (p.hide_elapsed / WHEEL_HIDE_FADE_SECONDS).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        if alpha > 0.0 {
+            let pc = player_color_rgba(side, state.active_color_index);
+
+            // Simply Love: PlayerNameAndDecorations.lua loads Cursor.png (tinted to PlayerColor).
+            children.push(act!(sprite(NAME_ENTRY_CURSOR_TEX):
+                align(0.5, 0.5):
+                xy(0.0, CURSOR_Y_IN_FRAME):
+                zoom(NAME_ENTRY_CURSOR_ZOOM):
+                z(13):
+                diffuse(pc[0], pc[1], pc[2], alpha)
+            ));
+
+            children.push(build_wheel(side, px, p, alpha));
+        }
+    } else if p.joined {
+        let pc = player_color_rgba(side, state.active_color_index);
+        let out_of_ranking = tr("Initials", "OutOfRanking");
+        children.push(act!(text:
+            font("miso"):
+            settext(out_of_ranking):
+            align(0.5, 0.5):
+            xy(0.0, CURSOR_Y_IN_FRAME):
+            zoom(0.7):
+            z(12):
+            diffuse(pc[0], pc[1], pc[2], 1.0):
+            horizalign(center)
+        ));
+    }
+
+    Actor::Frame {
+        align: [0.5, 0.5],
+        offset: [px, cy + PLAYER_FRAME_Y_OFF],
+        size: [SizeSpec::Px(0.0), SizeSpec::Px(0.0)],
+        children,
+        background: None,
+        z: 100,
+    }
+}
+
+pub fn push_actors(
+    actors: &mut Vec<Actor>,
+    state: &State,
+    stages: &[stage_stats::StageSummary],
+    _asset_manager: &AssetManager,
+) {
+    actors.reserve(64);
+
+    // Background
+    state.bg.push(
+        actors,
+        visual_style_bg::Params {
+            active_color_index: state.active_color_index,
+            backdrop_rgba: [0.0, 0.0, 0.0, 1.0],
+            alpha_mul: 1.0,
+        },
+    );
+
+    // Banner + title cycling (Simply Love behavior)
+    actors.extend(build_banner_and_title(state, stages));
+
+    for side in [profile_data::PlayerSide::P1, profile_data::PlayerSide::P2] {
+        if !state.players[profile_data::player_side_index(side)].joined {
+            continue;
+        }
+        actors.push(build_player_frame(side, state));
+    }
+
+    for side in [profile_data::PlayerSide::P1, profile_data::PlayerSide::P2] {
+        if !state.players[profile_data::player_side_index(side)].joined {
+            continue;
+        }
+        if let Some(list) = build_highscore_list(side, state, stages.len()) {
+            actors.push(list);
+        }
+    }
+}
+
+pub fn get_actors(
+    state: &State,
+    stages: &[stage_stats::StageSummary],
+    asset_manager: &AssetManager,
+) -> Vec<Actor> {
+    let mut actors = Vec::with_capacity(64);
+    push_actors(&mut actors, state, stages, asset_manager);
+    actors
+}
+
+pub fn in_transition() -> (Vec<Actor>, f32) {
+    transitions::fade_in_black(TRANSITION_IN_DURATION, 1100)
+}
+
+pub fn out_transition() -> (Vec<Actor>, f32) {
+    transitions::fade_out_black(TRANSITION_OUT_DURATION, 1100)
+}

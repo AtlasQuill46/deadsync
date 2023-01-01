@@ -1,0 +1,283 @@
+use crate::act;
+use crate::assets::{FontRole, current_machine_font_key_for_text};
+use crate::config::{self, MachineBarColor};
+use crate::engine::present::actors::{self, Actor, Background, SizeSpec};
+use crate::engine::present::cache::{SharedStrCache, cached_shared_str};
+use crate::engine::present::color;
+use crate::engine::space;
+use crate::engine::space::{screen_center_x, screen_height, screen_width};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+// --- Constants ---
+const BAR_H: f32 = 32.0;
+const AVATAR_SIZE: f32 = 32.0;
+const TEXT_CACHE_LIMIT: usize = 512;
+
+// --- Positioning for the main title on the top bar when left-aligned ---
+const TOP_TITLE_OFFSET_X: f32 = 10.0;
+const TOP_TITLE_OFFSET_Y: f32 = 15.0;
+
+thread_local! {
+    static STR_REF_CACHE: RefCell<SharedStrCache> =
+        RefCell::new(HashMap::with_capacity(64));
+}
+
+pub enum ScreenBarPosition {
+    Top,
+    Bottom,
+}
+
+pub enum ScreenBarTitlePlacement {
+    Left,
+    Center,
+}
+
+#[derive(Clone, Copy)]
+enum ScreenBarContext {
+    Normal,
+    SelectMusic,
+    NoBackground,
+    TitleMenu,
+}
+
+#[derive(Clone, Copy)]
+pub struct AvatarParams<'a> {
+    pub texture_key: &'a str,
+}
+
+pub struct ScreenBarParams<'a> {
+    pub title: &'a str,
+    pub title_placement: ScreenBarTitlePlacement,
+    pub position: ScreenBarPosition,
+    pub transparent: bool,
+
+    // Optional extra texts:
+    // • Top bar: these are rendered in Wendy at TOP_BAR_TITLE_PX.
+    // • Bottom bar: these are rendered in Miso at SIDE_TEXT_PX with SIDE_TEXT_MARGIN.
+    pub left_text: Option<&'a str>,
+    pub center_text: Option<&'a str>,
+    pub right_text: Option<&'a str>,
+
+    pub left_avatar: Option<AvatarParams<'a>>,
+    pub right_avatar: Option<AvatarParams<'a>>,
+
+    pub fg_color: [f32; 4], // text color
+}
+
+/// Helper to select a scale factor based on screen aspect ratio.
+fn wide_scale(normal: f32, wide: f32) -> f32 {
+    if space::is_wide() { wide } else { normal }
+}
+
+#[inline(always)]
+fn cached_str_ref(text: &str) -> Arc<str> {
+    cached_shared_str(&STR_REF_CACHE, text, TEXT_CACHE_LIMIT)
+}
+
+fn bar_background(transparent: bool, context: ScreenBarContext) -> Option<Background> {
+    if matches!(
+        context,
+        ScreenBarContext::TitleMenu | ScreenBarContext::NoBackground
+    ) {
+        return None;
+    }
+
+    let cfg = config::get();
+    match cfg.machine_bar_color.resolve(cfg.visual_style) {
+        MachineBarColor::Default if transparent => None,
+        MachineBarColor::Default => Some(Background::Color(color::rgba_hex("#a6a6a6"))),
+        MachineBarColor::Colored => {
+            Some(Background::Color(color::srpg9_rgba(cfg.simply_love_color)))
+        }
+        MachineBarColor::Transparent if matches!(context, ScreenBarContext::SelectMusic) => {
+            Some(Background::Color([0.0, 0.0, 0.0, 0.5]))
+        }
+        MachineBarColor::Transparent => None,
+    }
+}
+
+pub fn build(params: ScreenBarParams) -> Actor {
+    build_with_context(params, ScreenBarContext::Normal)
+}
+
+pub fn build_select_music(params: ScreenBarParams) -> Actor {
+    build_with_context(params, ScreenBarContext::SelectMusic)
+}
+
+pub fn build_title_menu(params: ScreenBarParams) -> Actor {
+    build_with_context(params, ScreenBarContext::TitleMenu)
+}
+
+pub fn build_no_background(params: ScreenBarParams) -> Actor {
+    build_with_context(params, ScreenBarContext::NoBackground)
+}
+
+fn build_with_context(params: ScreenBarParams, context: ScreenBarContext) -> Actor {
+    // Base placement per bar (height & anchor)
+    let (align, offset) = match params.position {
+        ScreenBarPosition::Top => ([0.0, 0.0], [0.0, 0.0]),
+        ScreenBarPosition::Bottom => ([0.0, 1.0], [0.0, screen_height()]),
+    };
+
+    let background = bar_background(params.transparent, context);
+
+    let mut children = Vec::with_capacity(4);
+    let title = cached_str_ref(params.title);
+    let left_text = params.left_text.map(cached_str_ref);
+    let center_text = params.center_text.map(cached_str_ref);
+    let right_text = params.right_text.map(cached_str_ref);
+
+    // All titles (Wendy font) use the same aspect-ratio-dependent scaling.
+    let title_scale = wide_scale(0.5, 0.6);
+
+    match params.position {
+        /* ============================== TOP BAR ============================== */
+        ScreenBarPosition::Top => {
+            // The main title (Wendy font) is the only text on the top bar.
+            let (title_align, title_xy, title_horiz_align) = match params.title_placement {
+                ScreenBarTitlePlacement::Left => {
+                    // Positioned relative to the bar's top-left corner.
+                    // The pivot is at the text's vertical center (0.5), matching SM behavior.
+                    (
+                        [0.0, 0.5],
+                        [TOP_TITLE_OFFSET_X, TOP_TITLE_OFFSET_Y],
+                        actors::TextAlign::Left,
+                    )
+                }
+                ScreenBarTitlePlacement::Center => {
+                    // Centered perfectly within the bar.
+                    (
+                        [0.5, 0.5],
+                        [screen_center_x(), 0.5 * BAR_H],
+                        actors::TextAlign::Center,
+                    )
+                }
+            };
+
+            // Create the actor first without the horizalign, then modify it.
+            let title_font = current_machine_font_key_for_text(FontRole::Header, &title);
+            let mut title_actor = act!(text:
+                align(title_align[0], title_align[1]):
+                xy(title_xy[0], title_xy[1]):
+                zoom(title_scale):
+                z(2):
+                diffuse(params.fg_color[0], params.fg_color[1], params.fg_color[2], params.fg_color[3]):
+                font(title_font): settext(title.clone())
+            );
+
+            // Now, apply the alignment from the variable.
+            if let Actor::Text { align_text, .. } = &mut title_actor {
+                *align_text = title_horiz_align;
+            }
+
+            children.push(title_actor);
+        }
+
+        /* ============================ BOTTOM BAR ============================ */
+        ScreenBarPosition::Bottom => {
+            // Center title (Wendy by default; Mega when MachineFont = Mega).
+            let bottom_title_font = current_machine_font_key_for_text(FontRole::Header, &title);
+            children.push(act!(text:
+                align(0.5, 0.5):
+                xy(screen_center_x(), 16.0):
+                zoom(0.5):
+                z(2):
+                diffuse(params.fg_color[0], params.fg_color[1], params.fg_color[2], params.fg_color[3]):
+                font(bottom_title_font): settext(title): horizalign(center)
+            ));
+
+            // Small side texts (Miso), positioned like Simply Love credits
+            let text_zoom = wide_scale(0.8, 0.9);
+
+            if let Some(avatar) = params.left_avatar {
+                children.push(act!(sprite(avatar.texture_key):
+                    align(0.0, 1.0):
+                    xy(0.0, BAR_H):
+                    setsize(AVATAR_SIZE, AVATAR_SIZE):
+                    z(2)
+                ));
+            }
+            if let Some(avatar) = params.right_avatar {
+                children.push(act!(sprite(avatar.texture_key):
+                    align(1.0, 1.0):
+                    xy(screen_width(), BAR_H):
+                    setsize(AVATAR_SIZE, AVATAR_SIZE):
+                    z(2)
+                ));
+            }
+
+            if let Some(text) = left_text {
+                let margin_x = wide_scale(38.0, 45.0);
+                children.push(act!(text:
+                    align(0.0, 1.0): // horizalign,left; vertalign,bottom
+                    xy(margin_x, BAR_H - 9.0):
+                    zoom(text_zoom):
+                    z(2):
+                    diffuse(params.fg_color[0], params.fg_color[1], params.fg_color[2], params.fg_color[3]):
+                    font("miso"): settext(text): horizalign(left)
+                ));
+            }
+            if let Some(text) = center_text {
+                children.push(act!(text:
+                    align(0.5, 1.0): // horizalign,center; vertalign,bottom
+                    xy(screen_center_x(), BAR_H - 9.0):
+                    zoom(text_zoom):
+                    z(2):
+                    diffuse(params.fg_color[0], params.fg_color[1], params.fg_color[2], params.fg_color[3]):
+                    font("miso"): settext(text): horizalign(center)
+                ));
+            }
+            if let Some(text) = right_text {
+                let margin_x = wide_scale(38.0, 45.0);
+                children.push(act!(text:
+                    align(1.0, 1.0): // horizalign,right; vertalign,bottom
+                    xy(screen_width() - margin_x, BAR_H - 9.0):
+                    zoom(text_zoom):
+                    z(2):
+                    diffuse(params.fg_color[0], params.fg_color[1], params.fg_color[2], params.fg_color[3]):
+                    font("miso"): settext(text): horizalign(right)
+                ));
+            }
+        }
+    }
+
+    Actor::Frame {
+        align,
+        offset,
+        size: [SizeSpec::Fill, SizeSpec::Px(BAR_H)],
+        children,
+        background,
+        z: 120i16,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_bar_params() -> ScreenBarParams<'static> {
+        ScreenBarParams {
+            title: "",
+            title_placement: ScreenBarTitlePlacement::Center,
+            position: ScreenBarPosition::Bottom,
+            transparent: false,
+            left_text: None,
+            center_text: None,
+            right_text: None,
+            left_avatar: None,
+            right_avatar: None,
+            fg_color: [1.0; 4],
+        }
+    }
+
+    #[test]
+    fn no_background_bar_has_no_frame_background() {
+        let actor = build_no_background(empty_bar_params());
+        let Actor::Frame { background, .. } = actor else {
+            panic!("screen bar should build a frame");
+        };
+        assert!(background.is_none());
+    }
+}
